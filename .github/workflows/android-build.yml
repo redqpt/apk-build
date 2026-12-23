@@ -65,6 +65,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ steps.config.outputs.gradle }}
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install Android SDK packages
         env:
           SDK: ${{ steps.config.outputs.sdk }}
