@@ -1,0 +1,147 @@
+name: Android APK Builder
+on:
+  push:
+    paths:
+      - source.zip
+      - build-config.json
+      - .github/workflows/android-build.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      name: ${{ steps.config.outputs.name }}
+      jdk: ${{ steps.config.outputs.jdk }}
+      sdk: ${{ steps.config.outputs.sdk }}
+      tools: ${{ steps.config.outputs.tools }}
+      alias: ${{ steps.config.outputs.alias }}
+      type: ${{ steps.config.outputs.type }}
+      cert: ${{ steps.config.outputs.cert }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Load project settings and extract ZIP
+        id: config
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os,re,zipfile,pathlib,stat
+          c=json.load(open('build-config.json'))
+          keys={'name':'name','jdk':'jdk','gradle':'gradle','sdk':'sdk','tools':'build_tools','task':'task','glob':'apk_glob','alias':'key_alias','type':'store_type','cert':'certificate_sha256'}
+          vals={k:str(c[v]) for k,v in keys.items()}
+          for k,v in vals.items():
+              if not re.fullmatch(r'[A-Za-z0-9_.:/*-]+',v): raise SystemExit('Invalid setting: '+k)
+          if not re.fullmatch('[0-9a-fA-F]{64}',vals['cert']): raise SystemExit('Expected certificate SHA256 required')
+          if vals['type'] not in ('PKCS12','JKS'): raise SystemExit('Unsupported key store type')
+          if '..' in vals['glob'] or vals['glob'].startswith('/'): raise SystemExit('Invalid APK path')
+          dest=pathlib.Path('source').resolve()
+          dest.mkdir()
+          with zipfile.ZipFile('source.zip') as z:
+              if sum(i.file_size for i in z.infolist()) > 1_000_000_000: raise SystemExit('ZIP expanded size exceeds limit')
+              for i in z.infolist():
+                  p=pathlib.PurePosixPath(i.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in i.filename or stat.S_ISLNK(i.external_attr>>16): raise SystemExit('Unsafe ZIP path')
+                  if any(x.lower() in ('signing','keystore','password.txt') for x in p.parts) or p.suffix.lower() in ('.p12','.jks','.keystore','.pfx','.pem','.key'): raise SystemExit('Remove signing credentials from source ZIP before upload')
+              z.extractall(dest)
+          roots=[p.parent for p in dest.rglob('settings.gradle')]+[p.parent for p in dest.rglob('settings.gradle.kts')]
+          roots=sorted(set(roots),key=lambda p:len(p.parts))
+          if not roots: raise SystemExit('Android Gradle project not found')
+          if len([p for p in roots if len(p.parts)==len(roots[0].parts)])!=1: raise SystemExit('Multiple project roots')
+          vals['root']=str(roots[0].relative_to(pathlib.Path.cwd()))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              for k,v in vals.items(): f.write(f'{k}={v}\n')
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.config.outputs.jdk }}
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.config.outputs.gradle }}
+      - name: Install Android SDK packages
+        env:
+          SDK: ${{ steps.config.outputs.sdk }}
+          TOOLS: ${{ steps.config.outputs.tools }}
+        run: |
+          sdkmanager "platforms;android-$SDK" "build-tools;$TOOLS"
+      - name: Build unsigned release APK
+        working-directory: ${{ steps.config.outputs.root }}
+        env:
+          TASK: ${{ steps.config.outputs.task }}
+        run: gradle --no-daemon --stacktrace "$TASK"
+      - name: Collect APK
+        env:
+          ROOT: ${{ steps.config.outputs.root }}
+          APK_GLOB: ${{ steps.config.outputs.glob }}
+        run: |
+          python3 - <<'PY'
+          import os,pathlib,shutil
+          files=list(pathlib.Path(os.environ['ROOT']).glob(os.environ['APK_GLOB']))
+          if len(files)!=1 or not files[0].is_file(): raise SystemExit('Exactly one unsigned APK required; adjust apk_glob')
+          pathlib.Path('out').mkdir()
+          shutil.copyfile(files[0],'out/unsigned.apk')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-apk
+          path: out/unsigned.apk
+          retention-days: 1
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ needs.build.outputs.jdk }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-apk
+          path: unsigned
+      - name: Set up signing tools
+        env:
+          TOOLS: ${{ needs.build.outputs.tools }}
+        run: sdkmanager "build-tools;$TOOLS"
+      - name: Sign and validate certificate
+        env:
+          KEY_B64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.APK_STORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.APK_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ needs.build.outputs.alias }}
+          EXPECTED: ${{ needs.build.outputs.cert }}
+          STORE_TYPE: ${{ needs.build.outputs.type }}
+          TOOLS: ${{ needs.build.outputs.tools }}
+          APP_NAME: ${{ needs.build.outputs.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$KEY_B64" && test -n "$STORE_PASS" || { echo "Missing signing secrets"; exit 1; }
+          export KEY_PASS="${KEY_PASS:-$STORE_PASS}"
+          KS="$(mktemp)"
+          trap 'rm -f "$KS"' EXIT
+          printf '%s' "$KEY_B64" | base64 -d > "$KS"
+          BT="$ANDROID_HOME/build-tools/$TOOLS"
+          mkdir -p release
+          "$BT/zipalign" -f -P 16 4 unsigned/unsigned.apk aligned.apk
+          "$BT/apksigner" sign --ks "$KS" --ks-type "$STORE_TYPE" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "release/$APP_NAME.apk" aligned.apk
+          "$BT/apksigner" verify --verbose --print-certs "release/$APP_NAME.apk" | tee /tmp/cert.txt
+          ACTUAL=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' /tmp/cert.txt)
+          test "${ACTUAL,,}" = "${EXPECTED,,}" || { echo "Signing certificate mismatch"; exit 1; }
+          "$BT/zipalign" -c -P 16 4 "release/$APP_NAME.apk"
+          "$BT/aapt" dump badging "release/$APP_NAME.apk" | sed -n "1p" > release/version.txt
+          echo "Certificate SHA256: $ACTUAL" >> release/version.txt
+          echo "Source commit: $GITHUB_SHA" >> release/version.txt
+          sha256sum "release/$APP_NAME.apk" > release/sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.name }}-APK-${{ github.run_number }}
+          path: release/
+          retention-days: 30
