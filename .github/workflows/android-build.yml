@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
       - name: Load project settings and extract ZIP
         id: config
         shell: bash
@@ -58,28 +59,39 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
               for k,v in vals.items(): f.write(f'{k}={v}\n')
           PY
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: ${{ steps.config.outputs.jdk }}
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ steps.config.outputs.gradle }}
-          - name: Install Android SDK packages
-        run: |
-          SDKMANAGER="/usr/local/lib/android/sdk/cmdline-tools/16.0/bin/sdkmanager"
-          "$SDKMANAGER" "platforms;android-$SDK" "build-tools;$TOOLS"
 
+      - name: Install Android SDK packages
+        shell: bash
         env:
           SDK: ${{ steps.config.outputs.sdk }}
           TOOLS: ${{ steps.config.outputs.tools }}
         run: |
-          sdkmanager "platforms;android-$SDK" "build-tools;$TOOLS"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          dirname "$SDKMANAGER" >> "$GITHUB_PATH"
+          if [ ! -f "$SDK_ROOT/platforms/android-$SDK/android.jar" ] || [ ! -x "$SDK_ROOT/build-tools/$TOOLS/apksigner" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-$SDK" "build-tools;$TOOLS"
+          fi
+
       - name: Build unsigned release APK
         working-directory: ${{ steps.config.outputs.root }}
         env:
           TASK: ${{ steps.config.outputs.task }}
         run: gradle --no-daemon --stacktrace "$TASK"
+
       - name: Collect APK
         env:
           ROOT: ${{ steps.config.outputs.root }}
@@ -92,11 +104,13 @@ jobs:
           pathlib.Path('out').mkdir()
           shutil.copyfile(files[0],'out/unsigned.apk')
           PY
+
       - uses: actions/upload-artifact@v4
         with:
           name: unsigned-apk
           path: out/unsigned.apk
           retention-days: 1
+
   sign:
     needs: build
     runs-on: ubuntu-24.04
@@ -106,14 +120,27 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ needs.build.outputs.jdk }}
+
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-apk
           path: unsigned
+
       - name: Set up signing tools
+        shell: bash
         env:
           TOOLS: ${{ needs.build.outputs.tools }}
-        run: sdkmanager "build-tools;$TOOLS"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          test -x "$SDKMANAGER"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ ! -x "$SDK_ROOT/build-tools/$TOOLS/apksigner" ]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "build-tools;$TOOLS"
+          fi
+
       - name: Sign and validate certificate
         env:
           KEY_B64: ${{ secrets.APK_KEYSTORE_BASE64 }}
@@ -144,6 +171,7 @@ jobs:
           echo "Certificate SHA256: $ACTUAL" >> release/version.txt
           echo "Source commit: $GITHUB_SHA" >> release/version.txt
           sha256sum "release/$APP_NAME.apk" > release/sha256.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ needs.build.outputs.name }}-APK-${{ github.run_number }}
