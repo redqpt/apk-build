@@ -1,0 +1,12 @@
+{
+  "name": "DongdongMusic",
+  "jdk": "17",
+  "gradle": "8.9",
+  "sdk": 35,
+  "build_tools": "35.0.0",
+  "task": ":app:assembleRelease",
+  "apk_glob": "app/build/outputs/apk/release/*-unsigned.apk",
+  "key_alias": "dongdong",
+  "store_type": "PKCS12",
+  "certificate_sha256": "4424bf7ea3117a2040085bf55e23035371c9894bcf4a494cdb4163451336ccc4"
+}
